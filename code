@@ -1,0 +1,49 @@
+//@version=6
+indicator(title="Rate Of Change", shorttitle="ROC", format=format.price, precision=2, timeframe="", timeframe_gaps=true)
+
+length = input.int(9, minval=1)
+source = input(close, "Source")
+
+smoothLength    = input.int(5, minval=1, title="Smoothing Length", group="平滑")
+smoothType      = input.string("EMA", options=["SMA","EMA","WMA"], title="Smoothing Type", group="平滑")
+
+extremeLookback = input.int(100, minval=10, title="Extreme Zone Lookback", group="极端区")
+extremeMult     = input.float(2.0, minval=0.5, step=0.1, title="Extreme Zone StdDev Multiplier", group="极端区")
+
+showExtremeBG   = input.bool(true, title="高亮极端区背景", group="显示")
+showCrossSignal = input.bool(true, title="显示反转箭头", group="显示")
+
+roc = 100 * (source - source[length])/source[length]
+rocColor = roc > 0 ? color.red : color.green
+
+plot(roc, color=rocColor, title="ROC", linewidth=2)
+hline(0, color=#787B86, title="Zero Line")
+
+rocSmoothed = smoothType == "SMA" ? ta.sma(roc, smoothLength) : smoothType == "EMA" ? ta.ema(roc, smoothLength) : ta.wma(roc, smoothLength)
+plot(rocSmoothed, color=color.new(color.yellow, 0), title="ROC Smoothed", linewidth=1)
+
+rocMean   = ta.sma(roc, extremeLookback)
+rocStd    = ta.stdev(roc, extremeLookback)
+upperBand = rocMean + extremeMult * rocStd
+lowerBand = rocMean - extremeMult * rocStd
+
+plot(upperBand, color=color.new(color.red, 60), title="Upper Extreme Band")
+plot(lowerBand, color=color.new(color.green, 60), title="Lower Extreme Band")
+
+isExtremeHigh = roc > upperBand
+isExtremeLow  = roc < lowerBand
+
+bgcolor(showExtremeBG and isExtremeHigh ? color.new(color.red, 85) : na)
+bgcolor(showExtremeBG and isExtremeLow  ? color.new(color.green, 85) : na)
+
+wasExtremeHigh = isExtremeHigh[1] or isExtremeHigh[2] or isExtremeHigh[3]
+wasExtremeLow  = isExtremeLow[1]  or isExtremeLow[2]  or isExtremeLow[3]
+
+crossDownFromHigh = showCrossSignal and wasExtremeHigh and ta.crossunder(roc, rocSmoothed)
+crossUpFromLow    = showCrossSignal and wasExtremeLow  and ta.crossover(roc, rocSmoothed)
+
+alertcondition(isExtremeHigh, title="ROC进入极端高位", message="ROC超过历史均值+N倍标准差，轮动速度过热")
+alertcondition(isExtremeLow, title="ROC进入极端低位", message="ROC低于历史均值-N倍标准差，轮动速度过冷")
+alertcondition(crossDownFromHigh, title="从极端高位回落", message="ROC从极端高位向下穿越平滑线，动能可能反转")
+alertcondition(crossUpFromLow, title="从极端低位反弹", message="ROC从极端低位向上穿越平滑线，动能可能反转")
+
