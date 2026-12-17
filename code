@@ -47,3 +47,298 @@ alertcondition(isExtremeLow, title="ROC进入极端低位", message="ROC低于�
 alertcondition(crossDownFromHigh, title="从极端高位回落", message="ROC从极端高位向下穿越平滑线，动能可能反转")
 alertcondition(crossUpFromLow, title="从极端低位反弹", message="ROC从极端低位向上穿越平滑线，动能可能反转")
 
+// ═══════════════════════════════════════════════════════════════════════════════════════
+// v2 增量升级 —— 以上原代码一字未改（变量、绘图、报警全部原样保留）；以下全部为新增。
+//
+// 用法：图表放任意「X / QQQ」比值，日线。例如 VTV/QQQ、XLP/QQQ、XLU/QQQ、(XLP+XLU+XLV)/3/QQQ。
+//       逻辑只读图表本身的比值，换分子不用改代码；换分母时改「② 分母代码」那一项即可。
+//       ROC 往上 = 分子跑赢 QQQ（资金流向价值 / 防御）= QQQ 相对走弱；ROC 往下 = 资金回到 QQQ。
+//       常用设置：Length 30、Source close、平滑 5 EMA。下面带「0 = 自动」的参数会按 Length 自动换算。
+//
+// 新标记一律按分母（QQQ）的角度命名（不超过 2 个汉字）：
+//   预底 / 底部  ROC 在高位拐头向下 → QQQ 可能见底 / 确认见底（上方，绿色）
+//   预顶 / 顶部  ROC 在低位拐头向上 → QQQ 可能见顶 / 确认见顶（下方，红色）
+//   避险 / 进攻  ROC 站稳零轴上方（防御占优，risk-off）/ 下方（QQQ 占优，risk-on）
+//   背离        比值创新高（低）但 ROC 没跟上：动能衰竭，最早的提示
+//   风控 / 解除  跨资产系统性风险门槛 开启 / 解除（紫色背景），补 2008 类行情的盲区
+//   受限        风控期间出现的「底部」：照样显示成灰色，但不当买点
+// ═══════════════════════════════════════════════════════════════════════════════════════
+
+// ── 输入 ─────────────────────────────────────────────────────────────────────────────
+grpW = "① 提前预警"
+warnMult      = input.float(1.5, minval=0.3, step=0.1, title="预警带 StdDev 倍数（应小于极端倍数）", group=grpW)
+showWarnBands = input.bool(true, title="显示预警带（虚线）", group=grpW)
+showEarly     = input.bool(true, title="显示 预底 / 预顶", group=grpW)
+showDiv       = input.bool(true, title="显示 背离", group=grpW)
+divLeft       = input.int(5, minval=2, title="背离：枢轴左侧 K 数", group=grpW)
+divRight      = input.int(3, minval=1, title="背离：枢轴右侧 K 数（= 确认延迟）", group=grpW)
+divMaxGap     = input.int(60, minval=10, title="背离：两个枢轴最多相隔 K 数", group=grpW)
+baseFilter    = input.bool(true, title="过滤基数效应（ROC 掉头必须是比值本身在转向，不只是 Length 天前的数据移出窗口）", group=grpW)
+
+grpC = "② 高胜率确认"
+showConfirm   = input.bool(true, title="显示 底部 / 顶部 / 受限", group=grpC)
+setupLookIn   = input.int(0, minval=0, title="进入极端区后，多少根 K 内有效（0 = 自动：Length 的一半，至少 10）", group=grpC)
+retracePct    = input.float(25, minval=5, maxval=90, title="ROC 从极值回撤 ≥ %（相对均值的距离）", group=grpC)
+ratioEmaLen   = input.int(5, minval=2, title="比值自身 EMA（比值价格也要掉头）", group=grpC)
+useQQQ        = input.bool(true, title="用分母自身的价格行为确认", group=grpC)
+qqqSym        = input.symbol("NASDAQ:QQQ", title="分母代码（图表是 X/QQQ 就填 QQQ）", group=grpC)
+qqqEmaLen     = input.int(5, minval=2, title="分母 EMA", group=grpC)
+minExtra      = input.int(1, minval=0, maxval=2, title="两项附加确认至少满足几项（比值掉头 / 分母转强）", group=grpC)
+statNIn       = input.int(0, minval=0, title="胜率统计：信号后第 N 根 K 看分母涨跌（0 = 自动：Length 的 2/3，至少 10）", group=grpC)
+showOrigArrow = input.bool(true, title="补画原「反转」信号小箭头（原代码有开关但没画）", group=grpC)
+
+grpZ = "③ 零轴"
+showZero    = input.bool(true, title="显示 避险 / 进攻", group=grpZ)
+zeroConfirm = input.int(2, minval=1, title="穿越后需在同一侧维持 K 数", group=grpZ)
+
+grpR = "④ 系统性风控（跨资产，日线）"
+useGate      = input.bool(true, title="启用系统性风控", group=grpR)
+blockBottoms = input.bool(true, title="风控期间把「底部」降级为「受限」", group=grpR)
+gateOn       = input.int(3, minval=1, maxval=7, title="开启：≥ 几项亮灯", group=grpR)
+gateOff      = input.int(1, minval=0, maxval=6, title="解除：≤ 几项亮灯", group=grpR)
+gateOffBars  = input.int(5, minval=1, title="解除需连续维持 K 数", group=grpR)
+hyOasSym     = input.symbol("FRED:BAMLH0A0HYM2", title="1 高收益债 OAS（%）", group=grpR)
+hyOasLvl     = input.float(6.0, step=0.5, title="   OAS ≥", group=grpR)
+hyOasJump    = input.float(1.0, step=0.1, title="   或 20 日上升 ≥ 百分点", group=grpR)
+hygSym       = input.symbol("AMEX:HYG", title="2 信用：HYG", group=grpR)
+iefSym       = input.symbol("NASDAQ:IEF", title="   ÷ IEF", group=grpR)
+creditLen    = input.int(50, minval=5, title="   HYG/IEF 回看", group=grpR)
+creditTh     = input.float(-3.0, step=0.5, title="   跌幅 ≤ %（且在 200 日线下）", group=grpR)
+vixSym       = input.symbol("CBOE:VIX", title="3 VIX", group=grpR)
+vix3mSym     = input.symbol("CBOE:VIX3M", title="   ÷ VIX3M（期限倒挂）", group=grpR)
+termTh       = input.float(1.0, step=0.01, title="   VIX/VIX3M ≥", group=grpR)
+vixLvl       = input.float(30, step=1, title="4 VIX ≥", group=grpR)
+spxSym       = input.symbol("SP:SPX", title="5 趋势：SPX 在下行的 200 日线下", group=grpR)
+xlfSym       = input.symbol("AMEX:XLF", title="6 金融股：XLF", group=grpR)
+spySym       = input.symbol("AMEX:SPY", title="   ÷ SPY", group=grpR)
+finLen       = input.int(60, minval=5, title="   回看", group=grpR)
+finTh        = input.float(-8.0, step=0.5, title="   跌幅 ≤ %", group=grpR)
+dxySym       = input.symbol("TVC:DXY", title="7 美元挤兑：DXY", group=grpR)
+dxyLen       = input.int(20, minval=5, title="   回看", group=grpR)
+dxyTh        = input.float(3.0, step=0.5, title="   涨幅 ≥ %", group=grpR)
+
+// 「0 = 自动」的参数：按 Length 换算（Length 30 → 触发窗口 15、胜率看第 20 根 K）
+setupLookback = setupLookIn > 0 ? setupLookIn : math.max(10, math.round(length / 2))
+statN         = statNIn > 0 ? statNIn : math.max(10, math.round(length * 2 / 3))
+
+// ── ④ 系统性风控：7 项跨资产指标投票 + 迟滞（先算，下面的信号要用）───────────────────────
+oas      = request.security(hyOasSym, "D", close, lookahead=barmerge.lookahead_off)
+oasChg   = request.security(hyOasSym, "D", close - close[20], lookahead=barmerge.lookahead_off)
+hyg      = request.security(hygSym,   "D", close, lookahead=barmerge.lookahead_off)
+ief      = request.security(iefSym,   "D", close, lookahead=barmerge.lookahead_off)
+vix      = request.security(vixSym,   "D", close, lookahead=barmerge.lookahead_off)
+vix3m    = request.security(vix3mSym, "D", close, lookahead=barmerge.lookahead_off)
+spx      = request.security(spxSym,   "D", close, lookahead=barmerge.lookahead_off)
+spxMa    = request.security(spxSym,   "D", ta.sma(close, 200), lookahead=barmerge.lookahead_off)
+spxMaOld = request.security(spxSym,   "D", ta.sma(close, 200)[20], lookahead=barmerge.lookahead_off)
+xlf      = request.security(xlfSym,   "D", close, lookahead=barmerge.lookahead_off)
+spy      = request.security(spySym,   "D", close, lookahead=barmerge.lookahead_off)
+dxy      = request.security(dxySym,   "D", close, lookahead=barmerge.lookahead_off)
+
+credit    = hyg / ief
+creditRoc = 100 * (credit - credit[creditLen]) / credit[creditLen]
+creditMa  = ta.sma(credit, 200)
+vixTerm   = vix / vix3m
+fin       = xlf / spy
+finRoc    = 100 * (fin - fin[finLen]) / fin[finLen]
+dxyRoc    = 100 * (dxy - dxy[dxyLen]) / dxy[dxyLen]
+
+r1 = oas >= hyOasLvl or oasChg >= hyOasJump              // 信用利差高位或急升（2007 年中已开始走阔）
+r2 = creditRoc <= creditTh and credit < creditMa          // 高收益债相对国债破位
+r3 = vixTerm >= termTh                                    // VIX 期限倒挂（2008、2020 大部分时间）
+r4 = vix >= vixLvl                                        // 恐慌水平
+r5 = spx < spxMa and spxMa < spxMaOld                     // 大盘在下行的 200 日线下
+r6 = finRoc <= finTh                                      // 金融股领跌（2008、2023 SVB）
+r7 = dxyRoc >= dxyTh                                      // 美元挤兑（2008 年 7–11 月）
+riskScore = (r1 ? 1 : 0) + (r2 ? 1 : 0) + (r3 ? 1 : 0) + (r4 ? 1 : 0) + (r5 ? 1 : 0) + (r6 ? 1 : 0) + (r7 ? 1 : 0)
+riskAvail = (na(oas) ? 0 : 1) + (na(creditRoc) or na(creditMa) ? 0 : 1) + (na(vixTerm) ? 0 : 1) + (na(vix) ? 0 : 1) + (na(spxMaOld) ? 0 : 1) + (na(finRoc) ? 0 : 1) + (na(dxyRoc) ? 0 : 1)
+
+var bool riskOff = false
+var int  calmBars = 0
+if useGate
+    if not riskOff
+        if riskScore >= gateOn
+            riskOff  := true
+            calmBars := 0
+    else
+        calmBars := riskScore <= gateOff ? calmBars + 1 : 0
+        if calmBars >= gateOffBars
+            riskOff  := false
+            calmBars := 0
+else
+    riskOff := false
+riskOffStart = riskOff and not riskOff[1]
+riskOffEnd   = not riskOff and riskOff[1]
+bgcolor(useGate and riskOff ? color.new(color.purple, 86) : na, title="系统性风控背景")
+
+// ── 共用 ─────────────────────────────────────────────────────────────────────────────
+rocZ      = rocStd > 0 ? (roc - rocMean) / rocStd : 0.0
+warnUpper = rocMean + warnMult * rocStd
+warnLower = rocMean - warnMult * rocStd
+rocHist   = roc - rocSmoothed
+plot(warnUpper, title="Upper Warning Band", color=color.new(color.red, 78), style=plot.style_circles, linewidth=1, display=showWarnBands ? display.all : display.none)
+plot(warnLower, title="Lower Warning Band", color=color.new(color.green, 78), style=plot.style_circles, linewidth=1, display=showWarnBands ? display.all : display.none)
+
+// ── ① 提前预警 A：高位 / 低位动能衰减（还没穿平滑线之前）────────────────────────────────
+// ROC 在预警带以上、仍在平滑线上方，但离平滑线越来越近且自身掉头 → 防御的冲劲在衰减 → QQQ 可能快见底
+// 基数效应：ROC 是今天和 Length 天前比。Length 天前那天若大涨 / 大跌，它移出窗口时 ROC 会掉头，但比值本身可能还在原方向走。
+// 打开过滤后，预底要求比值当天没有上涨，预顶要求比值当天没有下跌。
+preBotRaw = (roc >= warnUpper or wasExtremeHigh) and rocHist > 0 and rocHist < rocHist[1] and roc < roc[1] and (not baseFilter or source <= source[1])
+preTopRaw = (roc <= warnLower or wasExtremeLow)  and rocHist < 0 and rocHist > rocHist[1] and roc > roc[1] and (not baseFilter or source >= source[1])
+var bool preBotUsed = false
+var bool preTopUsed = false
+if rocHist < 0
+    preBotUsed := false
+if rocHist > 0
+    preTopUsed := false
+preBottom = preBotRaw and not preBotUsed
+preTop    = preTopRaw and not preTopUsed
+if preBottom
+    preBotUsed := true
+if preTop
+    preTopUsed := true
+
+// ── ① 提前预警 B：比值与 ROC 背离（在枢轴确认后标回枢轴那根 K 线）─────────────────────────
+rocPh   = ta.pivothigh(roc, divLeft, divRight)
+rocPl   = ta.pivotlow(roc, divLeft, divRight)
+phFound = not na(rocPh)
+plFound = not na(rocPl)
+phRocPrev  = ta.valuewhen(phFound, roc[divRight], 1)
+phSrcPrev  = ta.valuewhen(phFound, source[divRight], 1)
+phBarPrev  = ta.valuewhen(phFound, bar_index - divRight, 1)
+phZonePrev = ta.valuewhen(phFound, roc[divRight] >= warnUpper[divRight] ? 1 : 0, 1)
+plRocPrev  = ta.valuewhen(plFound, roc[divRight], 1)
+plSrcPrev  = ta.valuewhen(plFound, source[divRight], 1)
+plBarPrev  = ta.valuewhen(plFound, bar_index - divRight, 1)
+plZonePrev = ta.valuewhen(plFound, roc[divRight] <= warnLower[divRight] ? 1 : 0, 1)
+// 比值更高的高点 + ROC 更低的高点（前一个高点在预警带以上）→ 防御的上涨在衰竭 → QQQ 底部临近
+divBottom = phFound and source[divRight] > phSrcPrev and roc[divRight] < phRocPrev and phZonePrev == 1 and (bar_index - divRight - phBarPrev) <= divMaxGap
+// 比值更低的低点 + ROC 更高的低点（前一个低点在预警带以下）→ 防御的下跌在衰竭 → QQQ 顶部临近
+divTop    = plFound and source[divRight] < plSrcPrev and roc[divRight] > plRocPrev and plZonePrev == 1 and (bar_index - divRight - plBarPrev) <= divMaxGap
+
+// ── ② 高胜率确认：极端区 → 拐头穿平滑线 → 实质回撤 → 附加确认 → 风控过滤，每段只出一次 ─────────
+qqqC  = request.security(qqqSym, "D", close, lookahead=barmerge.lookahead_off)
+qqqE  = request.security(qqqSym, "D", ta.ema(close, qqqEmaLen), lookahead=barmerge.lookahead_off)
+qqqH1 = request.security(qqqSym, "D", high[1], lookahead=barmerge.lookahead_off)
+qqqL1 = request.security(qqqSym, "D", low[1], lookahead=barmerge.lookahead_off)
+
+bsExtHigh = ta.barssince(isExtremeHigh)
+bsExtLow  = ta.barssince(isExtremeLow)
+rocMaxWin = ta.highest(roc, setupLookback + 1)
+rocMinWin = ta.lowest(roc, setupLookback + 1)
+ratioEma  = ta.ema(source, ratioEmaLen)
+
+retraceDn = rocMaxWin > rocMean and (rocMaxWin - roc) >= (rocMaxWin - rocMean) * retracePct / 100
+retraceUp = rocMinWin < rocMean and (roc - rocMinWin) >= (rocMean - rocMinWin) * retracePct / 100
+qqqUp     = qqqC > qqqE or qqqC > qqqH1
+qqqDn     = qqqC < qqqE or qqqC < qqqL1
+needExtra = math.min(minExtra, useQQQ ? 2 : 1)
+extraBot  = (source < ratioEma ? 1 : 0) + (useQQQ and qqqUp ? 1 : 0)
+extraTop  = (source > ratioEma ? 1 : 0) + (useQQQ and qqqDn ? 1 : 0)
+
+var bool botArmed = false
+var bool topArmed = false
+if isExtremeHigh
+    botArmed := true
+if isExtremeLow
+    topArmed := true
+if bsExtHigh > setupLookback
+    botArmed := false
+if bsExtLow > setupLookback
+    topArmed := false
+
+botCore       = botArmed and rocHist < 0 and retraceDn and extraBot >= needExtra
+topCore       = topArmed and rocHist > 0 and retraceUp and extraTop >= needExtra
+bottomBlocked = botCore and useGate and riskOff and blockBottoms
+confirmBottom = botCore and not bottomBlocked
+confirmTop    = topCore
+if botCore
+    botArmed := false
+if topCore
+    topArmed := false
+
+// ── ③ 零轴：穿越后在同一侧站稳 N 根 K 才算（过滤零轴附近来回抖）────────────────────────────
+bsNotPos = ta.barssince(roc <= 0)
+bsNotNeg = ta.barssince(roc >= 0)
+zeroUp   = bsNotPos == zeroConfirm      // 防御转强：risk-off
+zeroDn   = bsNotNeg == zeroConfirm      // QQQ 转强：risk-on
+
+// ── 胜率统计：信号出现后第 N 根 K 线，分母（QQQ）方向对不对（确认信号 vs 原信号）──────────────────
+qqqRetN = qqqC / qqqC[statN] - 1
+var int cbN = 0
+var int cbW = 0
+var int ctN = 0
+var int ctW = 0
+var int obN = 0
+var int obW = 0
+var int otN = 0
+var int otW = 0
+if not na(qqqRetN)
+    if confirmBottom[statN]
+        cbN += 1
+        cbW += qqqRetN > 0 ? 1 : 0
+    if confirmTop[statN]
+        ctN += 1
+        ctW += qqqRetN < 0 ? 1 : 0
+    if crossDownFromHigh[statN]
+        obN += 1
+        obW += qqqRetN > 0 ? 1 : 0
+    if crossUpFromLow[statN]
+        otN += 1
+        otW += qqqRetN < 0 ? 1 : 0
+
+// ── 绘图（全部新增）─────────────────────────────────────────────────────────────────────
+plotshape(showOrigArrow and crossDownFromHigh, title="原信号：高位回落", style=shape.arrowdown, location=location.top, color=color.new(color.gray, 20), size=size.tiny)
+plotshape(showOrigArrow and crossUpFromLow,    title="原信号：低位反弹", style=shape.arrowup,   location=location.bottom, color=color.new(color.gray, 20), size=size.tiny)
+
+plotshape(showEarly and preBottom, title="预底", style=shape.triangledown, location=location.top,    color=color.new(color.lime, 35),   text="预底", textcolor=color.new(color.lime, 0),   size=size.tiny)
+plotshape(showEarly and preTop,    title="预顶", style=shape.triangleup,   location=location.bottom, color=color.new(color.orange, 35), text="预顶", textcolor=color.new(color.orange, 0), size=size.tiny)
+
+plotshape(showDiv and divBottom, title="背离（QQQ 底部临近）", style=shape.diamond, location=location.top,    color=color.new(color.teal, 20),    text="背离", textcolor=color.new(color.teal, 0),    size=size.tiny, offset=-divRight)
+plotshape(showDiv and divTop,    title="背离（QQQ 顶部临近）", style=shape.diamond, location=location.bottom, color=color.new(color.fuchsia, 20), text="背离", textcolor=color.new(color.fuchsia, 0), size=size.tiny, offset=-divRight)
+
+plotshape(showConfirm and confirmBottom, title="底部", style=shape.labeldown, location=location.top,    color=color.new(color.green, 0), text="底部", textcolor=color.white, size=size.small)
+plotshape(showConfirm and confirmTop,    title="顶部", style=shape.labelup,   location=location.bottom, color=color.new(color.red, 0),   text="顶部", textcolor=color.white, size=size.small)
+plotshape(showConfirm and bottomBlocked, title="受限", style=shape.labeldown, location=location.top,    color=color.new(color.gray, 10), text="受限", textcolor=color.white, size=size.small)
+
+plotshape(showZero and zeroUp ? 0.0 : na, title="避险", style=shape.circle, location=location.absolute, color=color.new(color.orange, 0), text="避险", textcolor=color.new(color.orange, 0), size=size.tiny)
+plotshape(showZero and zeroDn ? 0.0 : na, title="进攻", style=shape.circle, location=location.absolute, color=color.new(color.aqua, 0),   text="进攻", textcolor=color.new(color.aqua, 0),   size=size.tiny)
+
+plotshape(useGate and riskOffStart, title="风控", style=shape.flag,   location=location.top, color=color.new(color.purple, 0), text="风控", textcolor=color.new(color.purple, 0), size=size.small)
+plotshape(useGate and riskOffEnd,   title="解除", style=shape.circle, location=location.top, color=color.new(color.purple, 40), text="解除", textcolor=color.new(color.purple, 0), size=size.tiny)
+
+// ── 状态读数：只进 Data Window（右侧数据窗口，悬停任一根 K 线即可看）───────────────────────
+// 原脚本在 indicator() 里用了 timeframe 参数，Pine 规定这类脚本不能用表格 / 标签等绘图对象，
+// 所以面板改为 Data Window 读数，图上不多画任何东西。
+plot(rocZ,                                   title="ROC z 值",                  display=display.data_window)
+plot(riskOff ? 1 : 0,                        title="系统性风控（1=开启）",       display=display.data_window)
+plot(riskScore,                              title="风控 亮灯项数",              display=display.data_window)
+plot(riskAvail,                              title="风控 有数据的项数",          display=display.data_window)
+plot(oas,                                    title="1 HY OAS（%）",              display=display.data_window)
+plot(creditRoc,                              title="2 HYG/IEF 回看涨跌（%）",    display=display.data_window)
+plot(vixTerm,                                title="3 VIX/VIX3M",                display=display.data_window)
+plot(vix,                                    title="4 VIX",                      display=display.data_window)
+plot(spxMa > 0 ? 100 * (spx / spxMa - 1) : na, title="5 SPX 距 200 日线（%）",   display=display.data_window)
+plot(finRoc,                                 title="6 XLF/SPY 回看涨跌（%）",    display=display.data_window)
+plot(dxyRoc,                                 title="7 DXY 回看涨跌（%）",        display=display.data_window)
+plot(cbN > 0 ? 100.0 * cbW / cbN : na,       title="底部 胜率%（确认信号）",     display=display.data_window)
+plot(cbN,                                    title="底部 次数（确认信号）",      display=display.data_window)
+plot(obN > 0 ? 100.0 * obW / obN : na,       title="底部 胜率%（原信号）",       display=display.data_window)
+plot(obN,                                    title="底部 次数（原信号）",        display=display.data_window)
+plot(ctN > 0 ? 100.0 * ctW / ctN : na,       title="顶部 胜率%（确认信号）",     display=display.data_window)
+plot(ctN,                                    title="顶部 次数（确认信号）",      display=display.data_window)
+plot(otN > 0 ? 100.0 * otW / otN : na,       title="顶部 胜率%（原信号）",       display=display.data_window)
+plot(otN,                                    title="顶部 次数（原信号）",        display=display.data_window)
+
+// ── 报警（全部新增，原 4 个不动）──────────────────────────────────────────────────────────
+alertcondition(preBottom,     title="预底：ROC 高位动能衰减",   message="ROC 在高位动能衰减，防御冲劲减弱，QQQ 可能快见底（预警）")
+alertcondition(preTop,        title="预顶：ROC 低位动能回升",   message="ROC 在低位动能回升，资金开始回流防御，QQQ 可能快见顶（预警）")
+alertcondition(divBottom,     title="背离：QQQ 底部临近",       message="比值创新高但 ROC 没有，防御上涨衰竭，QQQ 底部临近")
+alertcondition(divTop,        title="背离：QQQ 顶部临近",       message="比值创新低但 ROC 没有，防御下跌衰竭，QQQ 顶部临近")
+alertcondition(confirmBottom, title="底部：QQQ 见底确认",       message="ROC 极端高位拐头 + 回撤 + 附加确认，QQQ 见底确认")
+alertcondition(confirmTop,    title="顶部：QQQ 见顶确认",       message="ROC 极端低位抬头 + 回升 + 附加确认，QQQ 见顶确认")
+alertcondition(bottomBlocked, title="受限：风控期间的底部信号", message="出现底部信号，但系统性风控开启中，不当作买点")
+alertcondition(zeroUp,        title="避险：ROC 站上零轴",       message="ROC 站稳零轴上方，防御占优，risk-off")
+alertcondition(zeroDn,        title="进攻：ROC 跌破零轴",       message="ROC 站稳零轴下方，QQQ 占优，risk-on")
+alertcondition(riskOffStart,  title="风控：系统性风险开启",     message="跨资产系统性风险门槛触发（信用 / 波动率 / 趋势 / 金融股 / 美元），底部信号降级")
+alertcondition(riskOffEnd,    title="解除：系统性风险解除",     message="跨资产系统性风险门槛解除")
